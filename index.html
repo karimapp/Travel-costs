@@ -81,7 +81,7 @@ const mad=v=>n0(v)+' MAD';
 const num=s=>parseFloat(String(s).replace(/\s/g,'').replace(',','.'))||0;
 const dl=d=>{const p=d.split('-').map(Number);return new Date(p[0],p[1]-1,p[2]).toLocaleDateString('en-GB',{weekday:'short',day:'numeric',month:'short'})};
 const toMad=(e,t)=>e.a*(t.rates[e.c]||1);
-function fresh(){const id=uid();return{v:1,names:['Me','Wife'],cur:id,del:[],upd:Date.now(),trips:[{id:id,name:'My trip',budget:0,rates:{MAD:1,EUR:10.8},ex:[]}]}}
+function fresh(){const id=uid();return{v:1,names:['Me','Wife'],cur:id,del:[],upd:Date.now(),trips:[{id:id,name:'My trip',budget:0,rates:{MAD:1,EUR:10.8},u:Date.now(),ex:[]}]}}
 function merge(A,B){
   const del=new Set([].concat(A.del||[],B.del||[]));const m=new Map();
   [B,A].forEach(src=>src.trips.forEach(t=>{
@@ -104,21 +104,38 @@ S.del=S.del||[];S.names=S.names||['Me','Wife'];
 const trip=()=>S.trips.find(t=>t.id===S.cur)||S.trips[0];
 
 function use(n){return new Promise(r=>{const go=()=>{try{if(window.claude&&window.claude.use){Promise.resolve(window.claude.use(n)).then(r,()=>r(null));return}}catch(e){}r(null)};if(window.claude)go();else addEventListener('load',go)})}
-let ART,DL=null,status='';
-const artP=Promise.resolve(null);
-const ST={local:'Saved on this phone',saving:'Saving…',ro:'View only · kept on this phone',err:'Not saved online · kept on this phone'};
-function updSt(){const el=$('#st');if(el)el.textContent=ST[status]||''}
-let pubT;
-function save(){S.upd=Date.now();try{localStorage.setItem(KEY,JSON.stringify(S))}catch(e){toast('Could not save on this phone')}}
-async function pub(){
-  if(sheet){clearTimeout(pubT);pubT=setTimeout(pub,2500);return}
-  const a=await artP;if(!a){status='local';updSt();return}
-  try{status='saving';updSt();await a.publish(doc())}
-  catch(e){const c=String((e&&(e.code||e.name))||'')+' '+String((e&&e.message)||'');
-    if(/conflict/.test(c))return;status=/not_writer|not_granted/.test(c)?'ro':'err';updSt()}
+let status='',lastSync='',syncT,inflight=false,again=false;
+const ST={syncing:'Syncing…',off:'Offline · will sync',err:'Sync problem · will retry'};
+function updSt(){const el=$('#st');if(el)el.textContent=!S.url?'':status==='synced'?'Synced '+lastSync:(ST[status]||'')}
+function persist(){try{localStorage.setItem(KEY,JSON.stringify(S))}catch(e){toast('Could not save on this phone')}}
+function save(){S.upd=Date.now();persist();clearTimeout(syncT);syncT=setTimeout(syncNow,800)}
+const catByName=n=>(CATS.find(c=>c.n===n)||CATS[6]).k;
+function payload(){const real=S.trips.filter(t=>!t.sample);
+  return{trips:real.map(t=>({id:t.id,name:t.name,budget:t.budget||0,rates:t.rates,u:t.u||0})),
+    ex:[].concat.apply([],real.map(t=>t.ex.map(e=>({id:e.id,trip:t.id,a:e.a,c:e.c,cat:cat(e.k).n,p:e.p||0,pn:S.names[e.p||0],n:e.n||'',d:e.d,t:e.t||0})))),
+    del:S.del.slice(-1000),names:S.names,namesU:S.namesU||0}}
+async function syncNow(){
+  if(!S.url)return;if(inflight){again=true;return}
+  if(navigator.onLine===false){status='off';updSt();return}
+  inflight=true;again=false;const sent=S.upd;status='syncing';updSt();
+  try{const res=await fetch(S.url,{method:'POST',headers:{'Content-Type':'text/plain;charset=utf-8'},body:JSON.stringify(payload())});
+    const d=await res.json();if(!d||!Array.isArray(d.trips))throw new Error((d&&d.error)||'bad answer');
+    applyRemote(d,sent);status='synced';const n=new Date();lastSync=pad(n.getHours())+':'+pad(n.getMinutes());
+  }catch(e){status=navigator.onLine===false?'off':'err'}
+  inflight=false;updSt();
+  if(status==='synced'&&(again||S.upd!==sent)){clearTimeout(syncT);syncT=setTimeout(syncNow,500)}
 }
-function doc(){return '<!DOCTYPE html><html lang="en"><head>'+HEAD+'<style id="css">'+$('#css').textContent+'</style></head><body><div id="main"></div><div id="sheet"></div><div id="toast" class="toast" role="status" aria-live="polite"></div><script id="data" type="application/json">'+JSON.stringify(S).replace(/</g,'\\u003c')+'<\/script><script id="app">'+$('#app').textContent+'<\/script></body></html>'}
-
+function applyRemote(d,sent){
+  const lastC={};S.trips.forEach(t=>{lastC[t.id]=t.lastC});
+  const R={trips:d.trips.map(t=>({id:String(t.id),name:String(t.name),budget:+t.budget||0,rates:t.rates&&typeof t.rates==='object'?t.rates:{MAD:1},u:+t.u||0,lastC:lastC[t.id],
+    ex:d.ex.filter(e=>String(e.trip)===String(t.id)).map(e=>({id:String(e.id),a:+e.a,c:String(e.c||'MAD'),k:catByName(e.cat),p:+e.p||0,n:String(e.n||''),d:String(e.d),t:+e.t||0}))})),
+    del:(d.del||[]).map(String),upd:0};
+  if(S.upd===sent){S.trips=R.trips;S.del=R.del}else{const m=merge(S,R);S.trips=m.trips;S.del=m.del}
+  if(Array.isArray(d.names)&&+d.namesU>(S.namesU||0)){S.names=d.names;S.namesU=+d.namesU}
+  if(!S.trips.length){const f=fresh();S.trips=f.trips;S.upd=Date.now();again=true}
+  if(!S.trips.some(t=>t.id===S.cur))S.cur=S.trips[0].id;
+  persist();if(!sheet)renderMain();
+}
 let tab='list',sheet=null,draft=null,tf=null,toastT,undoFn=null;
 function stats(t){
   const ex=t.ex.slice().sort((a,b)=>b.d.localeCompare(a.d)||(b.t||0)-(a.t||0));
@@ -210,7 +227,10 @@ function tripsHtml(){
   +S.trips.map(t=>'<button class="ti '+(t.id===S.cur?'on':'')+'" data-act="pick" data-id="'+esc(t.id)+'"><span><b>'+esc(t.name)+'</b><small>'+t.ex.length+' expense'+(t.ex.length===1?'':'s')+'</small></span><span>'+mad(t.ex.reduce((s,e)=>s+toMad(e,t),0))+'</span></button>').join('')
   +'<div class="acts"><button data-act="newtrip" class="pri">+ New trip</button><button data-act="edittrip">Edit this trip</button></div>'
   +'<h4>Who is travelling</h4><div class="names"><input id="n0" maxlength="16" value="'+esc(S.names[0])+'" aria-label="First traveller"><input id="n1" maxlength="16" value="'+esc(S.names[1])+'" aria-label="Second traveller"></div><button data-act="savenames" class="wide">Save names</button>'
-  +'<h4>Share with your partner</h4><p class="tip">Send this trip as a file (WhatsApp, AirDrop, mail). She opens the app, taps Import trip and picks the file. Importing again later merges new expenses without duplicates.</p>'
+  +'<h4>Shared Google Sheet</h4><p class="tip">'+(S.url?'Connected. Both phones using this address see the same trips.':'Paste the web app address from your Google Sheet to share trips live with your partner.')+'</p>'
+  +'<input id="surl" placeholder="https://script.google.com/macros/s/…/exec" value="'+esc(S.url||'')+'" aria-label="Google Sheet web app address">'
+  +'<div class="acts" style="margin-top:8px"><button data-act="saveurl" class="pri">'+(S.url?'Save address':'Connect')+'</button>'+(S.url?'<button data-act="syncnow">Sync now</button><button data-act="invite">Copy invite link</button>':'')+'</div>'
+  +'<h4>Without the Sheet</h4><p class="tip">Send this trip as a file (WhatsApp, AirDrop, mail). She opens the app, taps Import trip and picks the file. Importing again later merges new expenses without duplicates.</p>'
   +'<div class="acts" style="margin-top:8px"><button data-act="sendtrip">Send this trip</button><button data-act="imptrip">Import trip</button></div><input id="impf" type="file" accept=".json,application/json" hidden>';
 }
 function tripFormHtml(){
@@ -228,8 +248,8 @@ function saveTrip(){
   const rates={MAD:1};
   document.querySelectorAll('.rr').forEach(r=>{const c=r.querySelector('.rc').value.trim().toUpperCase(),v=num(r.querySelector('.rv').value);if(/^[A-Z]{3}$/.test(c)&&c!=='MAD'&&v>0)rates[c]=v});
   const name=$('#tn').value.trim()||'Trip',budget=num($('#tb').value);
-  if(t){t.ex.forEach(e=>{if(!rates[e.c])rates[e.c]=t.rates[e.c]||1});t.name=name;t.budget=budget;t.rates=rates}
-  else{const id=uid();S.trips.unshift({id:id,name:name,budget:budget,rates:rates,ex:[]});S.cur=id}
+  if(t){t.ex.forEach(e=>{if(!rates[e.c])rates[e.c]=t.rates[e.c]||1});t.name=name;t.budget=budget;t.rates=rates;t.u=Date.now()}
+  else{const id=uid();S.trips.unshift({id:id,name:name,budget:budget,rates:rates,u:Date.now(),ex:[]});S.cur=id}
   sheet=null;renderSheet();save();renderMain();toast(t?'Trip updated':'Trip created');
 }
 function delTrip(b){
@@ -269,7 +289,7 @@ document.addEventListener('click',ev=>{
   if(a==='tab'){tab=v;renderMain()}
   else if(a==='add')openAdd();
   else if(a==='edit')openAdd(id);
-  else if(a==='close'){sheet=null;renderSheet()}
+  else if(a==='close'){sheet=null;renderSheet();renderMain()}
   else if(a==='cur'){const ks=Object.keys(trip().rates);draft.c=ks[(ks.indexOf(draft.c)+1)%ks.length];b.textContent=draft.c;upAmt()}
   else if(a==='payer'){draft.p=+v;document.querySelectorAll('.seg button').forEach(x=>x.classList.toggle('on',x===b))}
   else if(a==='key')key(v);
@@ -281,7 +301,12 @@ document.addEventListener('click',ev=>{
   else if(a==='edittrip'){tf={id:S.cur};sheet='tf';renderSheet()}
   else if(a==='savetrip')saveTrip();
   else if(a==='deltrip')delTrip(b);
-  else if(a==='savenames'){S.names=[$('#n0').value.trim()||'Me',$('#n1').value.trim()||'Partner'];save();renderSheet();renderMain();toast('Names saved')}
+  else if(a==='savenames'){S.names=[$('#n0').value.trim()||'Me',$('#n1').value.trim()||'Partner'];S.namesU=Date.now();save();renderSheet();renderMain();toast('Names saved')}
+  else if(a==='saveurl'){const u=$('#surl').value.trim();
+    if(u&&!/^https:\/\/script\.google\.com\/.+\/exec$/.test(u)){toast('Use the address ending in /exec');return}
+    S.url=u;persist();sheet=null;renderSheet();renderMain();toast(u?'Connected. Syncing…':'Disconnected');if(u)syncNow()}
+  else if(a==='syncnow'){syncNow();toast('Syncing…')}
+  else if(a==='invite'){copy(location.origin+location.pathname+'?sheet='+encodeURIComponent(S.url),'Invite link copied. Send it to your partner.')}
   else if(a==='undo'){const f=undoFn;undoFn=null;$('#toast').classList.remove('show');if(f)f()}
   else if(a==='copy'){const t=trip(),tx=sumText(t,stats(t));if(navigator.share)navigator.share({text:tx}).catch(()=>{});else copy(tx,'Summary copied. Paste it in WhatsApp or a mail.')}
   else if(a==='sendtrip'){const t=trip();fileOut((t.name.replace(/[^\w-]+/g,'-').replace(/^-|-$/g,'')||'trip')+'.trip.json',JSON.stringify({kind:'travel-costs-trip',v:1,trip:t,del:S.del}),'application/json','Trip file saved')}
@@ -295,5 +320,11 @@ document.addEventListener('keydown',e=>{
   if(sheet!=='add'||/INPUT/.test(document.activeElement&&document.activeElement.tagName||''))return;
   if(/^[0-9]$/.test(e.key))key(e.key);else if(e.key===','||e.key==='.')key(',');else if(e.key==='Backspace')key('⌫');
 });
+try{const q=new URLSearchParams(location.search).get('sheet');
+  if(q&&/^https:\/\/script\.google\.com\/.+\/exec$/.test(q)){S.url=q;persist();history.replaceState(null,'',location.pathname)}}catch(e){}
 renderMain();
+syncNow();
+setInterval(()=>{if(document.visibilityState==='visible')syncNow()},30000);
+addEventListener('online',syncNow);
+document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible')syncNow()});
 }</script></body></html>
